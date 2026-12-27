@@ -1,0 +1,19 @@
+# Example app built from the Dockerfile next to this file, behind the Traefik that setup.sh installs.
+# Start it with: DOMAIN=build.example.com docker compose up -d --build
+name: build-test
+services:
+  build-test:
+    build: .
+    restart: unless-stopped
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [traefik]
+    labels:
+      traefik.enable: "true"
+      # The router name (build-test) must be unique on the server.
+      traefik.http.routers.build-test.rule: Host(`${DOMAIN:?Set DOMAIN to the hostname of the app}`)
+      # The port the app listens on inside the container.
+      traefik.http.services.build-test.loadbalancer.server.port: "8080"
+networks:
+  traefik:
+    external: true

@@ -84,6 +84,22 @@ If the page does not load, check the Traefik log:
 sudo docker compose --project-directory /opt/traefik logs traefik
 ```
 
+### Build on push with Arcane
+
+[`examples/build`](examples/build) has its own Dockerfile. Use it to test that Arcane builds and redeploys an app after a push:
+
+1. Point a hostname to the server, as above.
+2. In Arcane, add this repository (or your fork) as a Git repository, then add a Git sync:
+   - **Compose File Path:** `examples/build/compose.yaml`
+   - **Sync Files:** on. Without it, Arcane copies only the compose file and the build has no Dockerfile.
+   - **Redeploy After Sync:** Always
+   - **Auto Sync:** on, with a sync interval of 1 minute for the test
+   - **Environment Variables:** `DOMAIN=build.example.com`, with your own hostname
+3. Run the sync and open the hostname. The page shows when the image was built.
+4. Change the heading in `index.html` and push. After the next sync, the page shows the new heading and build time.
+
+Arcane checks the repository at the sync interval. A GitHub webhook cannot reach it, because Arcane is available only through Tailscale.
+
 ## Files on the server
 
 | Path | Content |
