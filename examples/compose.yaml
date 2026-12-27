@@ -6,7 +6,7 @@ services:
     image: traefik/whoami:v1.11.0
     restart: unless-stopped
     environment:
-      WHOAMI_NAME: sync-test-1
+      WHOAMI_NAME: sync-test-2
     security_opt: ["no-new-privileges:true"]
     # No "ports": Traefik reaches the container through the shared network.
     networks: [traefik]
