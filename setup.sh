@@ -1,31 +1,149 @@
 #!/usr/bin/env bash
-# Harden a fresh Ubuntu server (22.04 or newer). Asks for its settings, then applies them.
+# Harden a fresh Debian 12+, Raspberry Pi OS or Ubuntu 22.04+ server. Asks for its settings, then applies them.
 #
 # Usage: sudo ./setup.sh [PORT[/tcp|/udp]]...
 #   The SSH port is always opened. List any other inbound ports; the protocol defaults to tcp.
 #   Example: sudo ./setup.sh 80 443 51820/udp
 #   Selecting Traefik without the Cloudflare tunnel opens 80 and 443 for you.
-set -euo pipefail
+#   Command output goes to /var/log/server-setup.log. Set NO_COLOR=1 to turn colors off.
+set -Eeuo pipefail
+PATH=$PATH:/usr/sbin:/sbin # Debian's plain "su" leaves these out
 
 arcane_image=ghcr.io/getarcaneapp/manager:v3.5.0
 traefik_image=traefik:v3.8.3
 cloudflared_image=cloudflare/cloudflared:2026.12.2
 socket_proxy_image=tecnativa/docker-socket-proxy:v0.5.0
 
-die() { echo "ERROR: $*" >&2; exit 1; }
-step() { printf '\n==> %s\n' "$*"; }
+log=/var/log/server-setup.log
 warnings=()
 warn() { warnings+=("$*"); }
 
-# whiptail draws on stdout and answers on stderr, so swap the two.
-ask() { whiptail --title "Server setup" "$@" 3>&1 1>&2 2>&3 || die "Cancelled. Nothing was changed."; }
-say() { whiptail --title "Server setup" --msgbox "$1" 10 70; }
+# --- Interface ---------------------------------------------------------------
 
-apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -y -o DPkg::Lock::Timeout=300 "$@"; }
+exec 3>&2 # the terminal, also after the output of the commands moves to the log
+
+bold='' dim='' red='' green='' yellow='' cyan='' reset=''
+if [[ -t 3 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
+  bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' cyan=$'\e[36m' reset=$'\e[0m'
+fi
+# The Linux console, such as a screen on a Raspberry Pi, lacks most of these symbols.
+if [[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} == *[Uu][Tt][Ff]* && ${TERM:-} != linux ]]; then
+  s_top=┌ s_bar=│ s_end=└ s_ask=◆ s_ok=✔ s_bad=✖ s_warn=▲ s_mask=••••••••
+  s_on=● s_off=○ s_checked=◼ s_unchecked=◻ frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+else
+  s_top=+ s_bar='|' s_end=+ s_ask='?' s_ok=+ s_bad=x s_warn='!' s_mask='********'
+  s_on='(*)' s_off='( )' s_checked='[x]' s_unchecked='[ ]' frames=('|' / - "\\")
+fi
+
+ui() { printf '%s\n' "$*" >&3; }
+bar() { ui "$dim$s_bar$reset${1:+  $1}"; }
+say() { bar "$yellow$s_warn $1$reset"; }
+
+spinner='' current=''
+stop_spinner() {
+  [[ -n $spinner ]] || return 0
+  kill "$spinner" 2>/dev/null || true
+  wait "$spinner" 2>/dev/null || true
+  spinner=
+  printf '\r\e[K\e[?25h' >&3
+}
+finish_step() {
+  stop_spinner
+  [[ -z $current ]] || ui "$green$s_ok$reset  $current $dim$((SECONDS - started))s$reset"
+  current=
+}
+spin() {
+  local i=0
+  while kill -0 $$ 2>/dev/null; do
+    printf '\r%s  %s %s\e[K' "$cyan${frames[i++ % ${#frames[@]}]}$reset" "$current" "$dim$((SECONDS - started))s$reset" >&3
+    sleep 0.1
+  done
+}
+step() {
+  finish_step
+  current=$1 started=$SECONDS
+  echo "==> $1" >>"$log"
+  printf '\e[?25l' >&3
+  spin &
+  spinner=$!
+}
+
+die() {
+  stop_spinner
+  [[ -z $current ]] || ui "$red$s_bad$reset  $current"
+  ui "$red${bold}ERROR:$reset $*"
+  [[ -z $current ]] || ui "${dim}Full log: $log$reset"
+  exit 1
+}
+cancelled="Cancelled. Nothing was changed."
+
+# The prompts leave their result in $answer.
+ask() { # QUESTION [DEFAULT]
+  bar
+  ui "$cyan$s_ask$reset  $bold$1$reset"
+  IFS= read -rep "$s_bar  " -i "${2:-}" answer 2>&3 || die "$cancelled"
+}
+ask_secret() { # QUESTION
+  bar
+  ui "$cyan$s_ask$reset  $bold$1$reset"
+  printf '%s  ' "$dim$s_bar$reset" >&3
+  IFS= read -rs answer || die "$cancelled"
+  ui "$dim${answer:+$s_mask}$reset"
+}
+menu() { # one|many QUESTION "VALUE|LABEL|on"...
+  local kind=$1 question=$2 hint="up/down, enter" values=() labels=() on=() at=0 i mark key rest value label state
+  shift 2
+  for i in "$@"; do
+    IFS='|' read -r value label state <<<"$i"
+    values+=("$value") labels+=("$label") on+=("$state")
+  done
+  [[ $kind == one ]] || hint="up/down, space toggles, enter confirms"
+  bar
+  printf '\e[?25l\e[?7l' >&3 # without line wrap, the menu height stays known in a narrow terminal
+  ui "$cyan$s_ask$reset  $bold$question$reset $dim$hint$reset"
+  while :; do
+    for i in "${!values[@]}"; do
+      if [[ $kind == one ]]; then
+        mark=$s_off; ((i != at)) || mark=$green$s_on$reset
+      else
+        mark=$s_unchecked; [[ -z ${on[i]} ]] || mark=$green$s_checked$reset
+      fi
+      if ((i == at)); then label=$cyan${labels[i]}$reset; else label=$dim${labels[i]}$reset; fi
+      printf '\r%s  %s %s\e[K\n' "$dim$s_bar$reset" "$mark" "$label" >&3
+    done
+    IFS= read -rsn1 key || die "$cancelled"
+    if [[ $key == $'\e' ]]; then
+      rest=
+      IFS= read -rsn2 -t 0.2 rest || true
+      key=$rest
+    fi
+    case $key in
+      '[A' | OA | k) at=$(((at + ${#values[@]} - 1) % ${#values[@]})) ;;
+      '[B' | OB | j) at=$(((at + 1) % ${#values[@]})) ;;
+      ' ') if [[ $kind == many ]]; then if [[ -n ${on[at]} ]]; then on[at]=; else on[at]=on; fi; fi ;;
+      '') [[ -n ${rest+x} && -z $rest ]] || break ;; # a lone Escape is not Enter
+    esac
+    unset rest
+    printf '\e[%dA' "${#values[@]}" >&3
+  done
+  # Replace the list with the choice.
+  printf '\e[%dA\e[J\e[?25h\e[?7h' "${#values[@]}" >&3
+  answer=
+  if [[ $kind == one ]]; then
+    answer=${values[at]}
+    bar "${labels[at]}"
+  else
+    for i in "${!values[@]}"; do [[ -z ${on[i]} ]] || answer+=${answer:+$'\n'}${values[i]}; done
+    bar "${answer:+${answer//$'\n'/, }}"
+  fi
+}
+
+# Keeps changed configuration files, because nobody would see a question about them.
+apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; }
 
 # --- Checks ------------------------------------------------------------------
 
-[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0; }
+[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 0; }
 
 ports=()
 for arg in "$@"; do
@@ -36,15 +154,47 @@ for arg in "$@"; do
 done
 
 ((EUID == 0)) || die "Run this script as root, for example with sudo."
-[[ -t 0 && -t 1 ]] || die "This script asks questions, so run it in a terminal and not through a pipe."
+[[ -t 0 && -t 2 ]] || die "This script asks questions, so run it in a terminal and not through a pipe."
 # shellcheck source=/dev/null
 . /etc/os-release
-[[ $ID == ubuntu ]] || die "This script supports Ubuntu only."
-dpkg --compare-versions "$VERSION_ID" ge 22.04 || die "Ubuntu 22.04 or newer is required."
+# Derivatives use the packages of the release they are based on. Raspberry Pi OS counts as Debian.
+if [[ $ID == ubuntu || -n ${UBUNTU_CODENAME:-} ]]; then
+  distro=ubuntu codename=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
+elif [[ " $ID ${ID_LIKE:-} " == *" debian "* ]]; then
+  distro=debian codename=${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}
+else
+  die "This script supports Debian, Raspberry Pi OS, Ubuntu and their derivatives only."
+fi
+[[ -n $codename ]] || die "/etc/os-release does not name a release, so this version is not supported."
+# Derivatives number their releases differently, so compare glibc: Ubuntu 22.04 has 2.35, Debian 12 has 2.36.
+dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge 2.35 || die "Debian 12, Ubuntu 22.04 or newer is required."
+[[ -d /run/systemd/system ]] || die "This script needs a system that runs systemd."
+arch=$(dpkg --print-architecture)
 
-if ! command -v whiptail >/dev/null || ! command -v ssh-keygen >/dev/null; then
-  apt_get update
-  apt_get install whiptail openssh-client
+touch "$log"
+chmod 600 "$log"
+echo "--- $(date) ---" >>"$log"
+tty_state=$(stty -g)
+trap 'stop_spinner; stty "$tty_state" <&3 || true; printf "\e[?25h\e[?7h" >&3' EXIT
+trap 'ui; die "$cancelled"' INT
+failed() {
+  ((BASH_SUBSHELL == 0)) || exit 1 # the main shell reports it
+  stop_spinner
+  ui "$dim$(tail -n 15 "$log")$reset"
+  die "Setup stopped at line ${BASH_LINENO[*]: -2:1}. Keep this session open, fix the cause and run it again."
+}
+trap failed ERR
+
+ui
+ui "$dim$s_top$reset  ${bold}Server setup$reset $dim$distro $codename, $arch$reset"
+
+if ! command -v ssh-keygen >/dev/null || ! command -v curl >/dev/null; then
+  step "Installing what the setup itself needs"
+  {
+    apt_get update
+    apt_get install openssh-client curl ca-certificates
+  } >>"$log" 2>&1
+  finish_step
 fi
 
 # --- Questions ---------------------------------------------------------------
@@ -54,7 +204,8 @@ plain_keys() { grep -E '^(ssh-|ecdsa-|sk-)' "$1" 2>/dev/null || true; }
 valid_keys() { [[ -n $1 ]] && ssh-keygen -lf - <<<"$1" >/dev/null 2>&1; }
 
 while :; do
-  admin=$(ask --inputbox "Name of the admin user (created if missing):" 9 70 "${admin:-admin}")
+  ask "Name of the admin user (created if missing)" "${admin:-admin}"
+  admin=$answer
   if [[ ! $admin =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
     say "Use lowercase letters, digits, - and _, starting with a letter."
   elif uid=$(id -u "$admin" 2>/dev/null) && ((uid < 1000)); then
@@ -69,57 +220,76 @@ done
 password=
 if [[ $(passwd -S "$admin" 2>/dev/null | awk '{print $2}') != P ]]; then
   while :; do
-    password=$(ask --passwordbox "Password for '$admin' (used for sudo, at least 12 characters):" 9 70)
+    ask_secret "Password for '$admin' (used for sudo, at least 12 characters)"
+    password=$answer
     ((${#password} >= 12)) || { say "The password needs at least 12 characters."; continue; }
-    repeat=$(ask --passwordbox "Repeat the password:" 9 70)
-    [[ $password == "$repeat" ]] && break
+    ask_secret "Repeat the password"
+    [[ $password == "$answer" ]] && break
     say "The passwords do not match."
   done
 fi
 
 keys=$(plain_keys /root/.ssh/authorized_keys)
 key_source="copied from root"
+if ! valid_keys "$keys" && id "$admin" >/dev/null 2>&1; then
+  # Raspberry Pi Imager puts the key on the user it creates, not on root.
+  keys=$(plain_keys "$(getent passwd "$admin" | cut -d: -f6)/.ssh/authorized_keys")
+  key_source="already set for $admin"
+fi
 if ! valid_keys "$keys"; then
   key_source="pasted"
   while :; do
-    keys=$(ask --inputbox "Root has no usable SSH key. Paste the public key for '$admin':" 10 78)
+    ask "No usable SSH key was found. Paste the public key for '$admin'"
+    keys=$answer
     [[ $keys == "$(plain_keys <(echo "$keys"))" ]] && valid_keys "$keys" && break
     say "That is not a valid SSH public key. It should start with, for example, ssh-ed25519."
   done
 fi
 
-upgrades=$(ask --default-item 1 --menu "Automatic upgrades:" 12 74 3 \
-  1 "Security updates, reboot at 04:00 when needed (default)" \
-  2 "Security updates, never reboot" \
-  3 "All updates, reboot at 04:00 when needed")
+menu one "Automatic upgrades" \
+  "1|Security updates, reboot at 04:00 when needed (default)" \
+  "2|Security updates, never reboot" \
+  "3|All updates, reboot at 04:00 when needed"
+upgrades=$answer
 
-extras=$(ask --separate-output --checklist "Extras (space toggles, enter confirms):" 16 74 7 \
-  fail2ban "Ban IPs after repeated failed SSH logins" ON \
-  sysctl "Kernel and network hardening" ON \
-  docker "Docker Engine from Docker's repository" OFF \
-  swap "Swap file (you choose the size)" OFF \
-  arcane "Arcane, reachable only through Tailscale" OFF \
-  traefik "Traefik reverse proxy with HTTPS for your apps" OFF \
-  tunnel "Cloudflare tunnel to Traefik, no open web ports" OFF)
+menu many "Extras" \
+  "fail2ban|fail2ban: ban IPs after repeated failed SSH logins|on" \
+  "sysctl|sysctl: kernel and network hardening|on" \
+  "docker|docker: Docker Engine from Docker's repository" \
+  "swap|swap: swap file (you choose the size)" \
+  "arcane|arcane: Arcane, reachable only through Tailscale" \
+  "traefik|traefik: reverse proxy with HTTPS for your apps" \
+  "tunnel|tunnel: Cloudflare tunnel to Traefik, no open web ports"
+extras=$answer
 wants() { grep -qx "$1" <<<"$extras"; }
 if wants tunnel && ! wants traefik; then extras+=$'\ntraefik'; fi
 if { wants arcane || wants traefik; } && ! wants docker; then extras+=$'\ndocker'; fi
 if { wants arcane || wants traefik; } && command -v docker >/dev/null && ! docker compose version >/dev/null 2>&1; then
   die "Docker is installed without the compose plugin, which Arcane and Traefik need. Nothing was changed."
 fi
+if wants tunnel && [[ $arch != amd64 && $arch != arm64 ]]; then
+  die "Cloudflare has no tunnel image for $arch. On a Raspberry Pi, use the 64-bit OS. Nothing was changed."
+fi
+has_repo() { curl -fsSIL -o /dev/null "$1" || die "Cannot reach $1. There may be no packages for $distro $codename. Nothing was changed."; }
+if wants docker && ! command -v docker >/dev/null; then
+  [[ $(uname -m) != armv6l ]] || die "Docker does not support ARMv6 (Raspberry Pi 1 and Zero). Nothing was changed."
+  has_repo "https://download.docker.com/linux/$distro/dists/$codename/Release"
+fi
+if wants arcane; then has_repo "https://pkgs.tailscale.com/stable/$distro/$codename.noarmor.gpg"; fi
 
 tunnel_token=
 acme_email=
 if wants tunnel; then
   while :; do
     # The dashboard shows the token inside an install command, so accept the whole command.
-    answer=$(ask --passwordbox "Cloudflare tunnel token (Zero Trust dashboard, Networks, Tunnels, Create a tunnel):" 10 74)
+    ask_secret "Cloudflare tunnel token (Zero Trust dashboard, Networks, Tunnels, Create a tunnel)"
     [[ $answer =~ eyJ[A-Za-z0-9+/=_-]{50,} ]] && { tunnel_token=${BASH_REMATCH[0]}; break; }
     say "That does not contain a tunnel token. It is a long text that starts with eyJ."
   done
 elif wants traefik; then
   while :; do
-    acme_email=$(ask --inputbox "Email address for the Let's Encrypt account:" 9 70 "$acme_email")
+    ask "Email address for the Let's Encrypt account" "$acme_email"
+    acme_email=$answer
     [[ $acme_email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] && break
     say "That is not a valid email address."
   done
@@ -133,7 +303,8 @@ if wants swap; then
   else
     free_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)
     while :; do
-      swap_gb=$(ask --inputbox "Swap file size in GB ($free_gb GB free on disk):" 9 70 "${swap_gb:-2}")
+      ask "Swap file size in GB ($free_gb GB free on disk)" "${swap_gb:-2}"
+      swap_gb=$answer
       [[ $swap_gb =~ ^[1-9][0-9]{0,3}$ ]] && ((swap_gb < free_gb)) && break
       say "Enter a whole number of GB that is smaller than the free space ($free_gb GB)."
     done
@@ -141,18 +312,23 @@ if wants swap; then
 fi
 
 upgrade_names=([1]="security, reboot at 04:00" [2]="security, no reboot" [3]="all, reboot at 04:00")
-whiptail --title "Server setup" --yesno "Apply these settings?
-
-Admin user:  $admin
-SSH key:     $key_source
-SSH:         key login only, no root login
-Open ports:  SSH ${ports[*]}
-Upgrades:    ${upgrade_names[$upgrades]}
-Extras:      $(tr '\n' ' ' <<<"$extras")${swap_gb:+(swap: $swap_gb GB)}" 18 74 || die "Cancelled. Nothing was changed."
+bar
+bar "${bold}Summary$reset"
+row() { bar "$dim$(printf '%-12s' "$1")$reset $2"; }
+row "Admin user" "$admin"
+row "SSH key" "$key_source"
+row "SSH" "key login only, no root login"
+row "Open ports" "SSH ${ports[*]}"
+row "Upgrades" "${upgrade_names[$upgrades]}"
+row "Extras" "${extras//$'\n'/ }${swap_gb:+ (swap: $swap_gb GB)}"
+menu one "Apply these settings?" "yes|Yes" "no|No"
+[[ $answer == yes ]] || die "$cancelled"
+ui "$dim$s_end$reset"
 
 # --- Apply -------------------------------------------------------------------
 
-trap 'echo "ERROR: setup stopped at line $LINENO. Keep this session open, fix the cause and run it again." >&2' ERR
+cancelled="Interrupted. Keep this session open and run the setup again to finish it."
+exec </dev/null >>"$log" 2>&1
 
 step "Installing packages"
 if command -v cloud-init >/dev/null; then
@@ -207,6 +383,8 @@ ufw --force enable
 systemctl enable ufw
 # Does nothing if socket activation has not started sshd yet; the next login reads the new file.
 systemctl try-reload-or-restart ssh
+# Raspberry Pi OS ships with SSH disabled. Ubuntu may enable only the socket.
+systemctl is-enabled --quiet ssh.socket ssh.service 2>/dev/null || systemctl enable --now ssh
 
 if wants sysctl; then
   step "Hardening the kernel"
@@ -268,9 +446,9 @@ if wants docker; then
   else
     step "Installing Docker"
     install -d -m 755 /etc/apt/keyrings /etc/docker
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    curl -fsSL "https://download.docker.com/linux/$distro/gpg" -o /etc/apt/keyrings/docker.asc
     chmod 644 /etc/apt/keyrings/docker.asc
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
+    echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$distro $codename stable" \
       >/etc/apt/sources.list.d/docker.list
     # Published ports bypass ufw. "ip" covers the default bridge, the other option covers new networks.
     if [[ -e /etc/docker/daemon.json ]]; then
@@ -298,11 +476,16 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
-# Ubuntu's own 50unattended-upgrades already allows the security updates.
+# Adds to the distribution's own 50unattended-upgrades, which may not match on derivatives.
 {
-  if ((upgrades == 3)); then
-    # shellcheck disable=SC2016 # apt expands these, not the shell
-    echo 'Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-updates"; };'
+  if [[ $distro == ubuntu ]]; then
+    echo "Unattended-Upgrade::Allowed-Origins { \"Ubuntu:$codename-security\"; };"
+    if ((upgrades == 3)); then echo "Unattended-Upgrade::Allowed-Origins { \"Ubuntu:$codename-updates\"; };"; fi
+  else
+    echo "Unattended-Upgrade::Origins-Pattern { \"origin=Debian,codename=$codename-security,label=Debian-Security\"; };"
+    if ((upgrades == 3)); then
+      echo "Unattended-Upgrade::Origins-Pattern { \"origin=Debian,codename=$codename-updates\"; \"origin=Raspberry Pi Foundation,codename=$codename\"; };"
+    fi
   fi
   if ((upgrades == 2)); then
     echo 'Unattended-Upgrade::Automatic-Reboot "false";'
@@ -313,6 +496,12 @@ EOF
 } >/etc/apt/apt.conf.d/52unattended-upgrades-local
 systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
 unattended-upgrade || warn "The first upgrade run failed. See /var/log/unattended-upgrades/."
+if ((upgrades != 3)) && [[ $ID != raspbian ]] && grep -rqs archive.raspberrypi /etc/apt/sources.list.d; then
+  warn "Raspberry Pi's own packages, including the kernel, have no separate security updates. Upgrade them with apt, or choose all updates."
+fi
+if [[ $ID != ubuntu && $ID != debian && $ID != raspbian ]]; then
+  warn "$ID is a derivative. Check that it gets automatic upgrades: sudo unattended-upgrade --dry-run --debug"
+fi
 if ((upgrades == 2)) && [[ -e /var/run/reboot-required ]]; then
   warn "A reboot is needed to finish the upgrades."
 fi
@@ -408,13 +597,14 @@ fi
 
 if wants arcane; then
   step "Connecting Tailscale"
-  curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
-  curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+  curl -fsSL "https://pkgs.tailscale.com/stable/$distro/$codename.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+  curl -fsSL "https://pkgs.tailscale.com/stable/$distro/$codename.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
   apt_get update
   apt_get install tailscale
   if ! tailscale status >/dev/null 2>&1; then
-    echo "Open the link below in your browser and approve this server. Setup continues after that."
-    tailscale up
+    stop_spinner
+    ui "Open the link below in your browser and approve this server. Setup continues after that."
+    tailscale up >&3 2>&3
   fi
   ts_name=$(tailscale status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
   [[ -n $ts_name ]] || die "This server has no Tailscale DNS name. Enable MagicDNS in the Tailscale admin console and run setup again."
@@ -455,13 +645,21 @@ volumes:
   arcane-data:
 EOF
   docker compose --project-directory /opt/arcane up -d --wait
-  echo "If Tailscale prints a link now, open it to enable HTTPS for your network."
-  tailscale serve --bg --https=8443 http://127.0.0.1:3552
+  stop_spinner
+  ui "If Tailscale prints a link now, open it to enable HTTPS for your network."
+  tailscale serve --bg --https=8443 http://127.0.0.1:3552 >&3 2>&3
   warn "Arcane: $arcane_url (Tailscale only). User 'arcane', first password: sudo docker cp arcane:/app/data/initial-admin-password - | tar xO"
   warn "Tailscale lets every device that your tailnet policy allows reach all ports on this server, regardless of the firewall."
   warn "Tailscale is not upgraded automatically. Upgrade it with apt."
 fi
 
-step "Done"
-for warning in "${warnings[@]}"; do echo "NOTE: $warning"; done
-echo "Keep this session open. In a second terminal, check that this works: ssh -p ${ssh_ports[0]} $admin@SERVER, then sudo -v"
+finish_step
+ui
+ui "$green${bold}Setup complete$reset ${dim}Full log: $log$reset"
+if ((${#warnings[@]})); then
+  ui
+  for warning in "${warnings[@]}"; do ui "$yellow$s_warn$reset  $warning"; done
+fi
+ui
+ui "${bold}Next:$reset keep this session open. In a second terminal, check that this works:"
+ui "  ${cyan}ssh -p ${ssh_ports[0]} $admin@SERVER$reset, then ${cyan}sudo -v$reset"
