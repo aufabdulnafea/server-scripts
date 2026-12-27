@@ -1,0 +1,19 @@
+# Example app behind the Traefik that setup.sh installs. Works with and without the Cloudflare tunnel.
+# Start it with: DOMAIN=app.example.com docker compose up -d
+name: whoami
+services:
+  whoami:
+    image: traefik/whoami:v1.11.0
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # No "ports": Traefik reaches the container through the shared network.
+    networks: [traefik]
+    labels:
+      traefik.enable: "true"
+      # The router name (whoami) must be unique on the server.
+      traefik.http.routers.whoami.rule: Host(`${DOMAIN:?Set DOMAIN to the hostname of the app}`)
+      # The port the app listens on inside the container.
+      traefik.http.services.whoami.loadbalancer.server.port: "80"
+networks:
+  traefik:
+    external: true
